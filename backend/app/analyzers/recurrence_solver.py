@@ -5,6 +5,14 @@ from app.analyzers.complexity_classes import ComplexityClass
 LoopBranching = int | Literal["input_size"] | None
 
 
+# Local-work shapes the Master Theorem is stated for: f(n) = n^d log^k n.
+# Anything else (exponential, factorial, multi-variable sums, unresolved
+# costs) has no (d, k) for the case comparison to use.
+_MASTER_THEOREM_WORK_CATEGORIES = frozenset(
+    {"constant", "logarithmic", "linear", "linearithmic", "polynomial"}
+)
+
+
 class RecurrenceRelation:
     """Holds structural recurrence parameters, derivation steps, and solved complexities."""
 
@@ -384,24 +392,81 @@ class RecurrenceSolver:
             rel.confidence_reasons = ["Master Theorem Case 1: p = 2 dominates linear work."]
             return
 
-        # General Master Theorem evaluation
+        # General Master Theorem evaluation.
+        #
+        # The theorem compares p = log_c(a) with the local work f(n). It
+        # applies only while f is polynomially bounded -- of the form
+        # n^d log^k n -- because every case is stated in terms of that d and
+        # k. Local work the analyzer models as exponential, factorial, a
+        # multi-variable sum or an unresolved cost has no such (d, k), so the
+        # recurrence is reported unsolved rather than forced into a
+        # polynomial answer it does not have.
+        if rel.local_work.category not in _MASTER_THEOREM_WORK_CATEGORIES:
+            unknown = ComplexityClass.unknown(
+                f"local work {rel.local_work.big_o} is not polynomially bounded"
+            )
+            rel.solved_complexity = rel.traversal_complexity = unknown
+            rel.is_solved = False
+            rel.confidence = "LOW"
+            reason = (
+                f"Local work {rel.local_work.big_o} is not of the form n^d log^k n, so the "
+                "Master Theorem does not determine this recurrence."
+            )
+            rel.derivation_steps = [
+                f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
+                f"Master Theorem exponent log_{c_int}({a}) = {p:.2f}.",
+                reason,
+            ]
+            rel.confidence_reasons = [reason]
+            return
+
         d = rel.local_work.poly_degree
-        if p > d:
+        k = rel.local_work.log_degree
+        work_str = f"n^{d:g}" + (f" log^{k:g} n" if k else "")
+
+        if p > d + 1e-6:
+            # Case 1: the leaves dominate. f is polynomially smaller than
+            # n^p, and the log^k factor does not close a polynomial gap.
             rel.solved_complexity = ComplexityClass.polynomial(p, var)
+            case_step = (
+                f"Master Theorem Case 1: p = {p:.2f} > d = {d:g}, so the recursion tree's "
+                f"leaves dominate and T({var}) = {rel.solved_complexity.tight_bound}."
+            )
         elif abs(p - d) < 1e-6:
-            rel.solved_complexity = ComplexityClass.linearithmic(var) if p == 1 else ComplexityClass.polynomial(p, var)
+            # Case 2: every level costs the same, and there are log_c(n)
+            # levels, so f(n) = Θ(n^p log^k n) gives Θ(n^p log^(k+1) n).
+            # k = 0 recovers the familiar Θ(n^p log n).
+            rel.solved_complexity = ComplexityClass.polynomial(p, var, log_degree=k + 1.0)
+            case_step = (
+                f"Master Theorem Case 2: p = {p:.2f} equals d = {d:g} with f({var}) = "
+                f"Θ({work_str}), so each of the log_{c_int}({var}) levels contributes equally "
+                f"and the solution gains one logarithmic factor: "
+                f"T({var}) = {rel.solved_complexity.tight_bound}."
+            )
         else:
-            rel.solved_complexity = ComplexityClass.polynomial(d, var)
+            # Case 3: the work at the root dominates, so T(n) = Θ(f(n)). The
+            # regularity condition a*f(n/c) <= q*f(n) for some q < 1 holds for
+            # every f this branch admits: for f = n^d log^k n it reduces to
+            # a / c^d < 1, which is exactly p < d.
+            rel.solved_complexity = ComplexityClass.polynomial(d, var, log_degree=k)
+            case_step = (
+                f"Master Theorem Case 3: p = {p:.2f} < d = {d:g}, so the root work dominates "
+                f"and T({var}) = Θ({work_str}). Regularity holds because f is polynomially "
+                f"bounded and a / {c_int}^d < 1 follows from p < d."
+            )
 
         rel.traversal_complexity = rel.solved_complexity
         rel.is_solved = True
         rel.confidence = "HIGH"
         rel.derivation_steps = [
             f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
-            f"Master Theorem evaluation with log_{c_int}({a}) = {p:.2f} and local work degree {d}.",
-            f"Derived asymptotic solution: {rel.solved_complexity.tight_bound}.",
+            f"Master Theorem exponent log_{c_int}({a}) = {p:.2f}; local work f({var}) = Θ({work_str}).",
+            case_step,
         ]
-        rel.confidence_reasons = ["Master Theorem criteria verified."]
+        rel.confidence_reasons = [
+            f"Master Theorem applied with p = {p:.2f} and polynomially bounded local work "
+            f"Θ({work_str})."
+        ]
 
     @classmethod
     def _solve_in_loop(cls, rel: RecurrenceRelation, var: str):
